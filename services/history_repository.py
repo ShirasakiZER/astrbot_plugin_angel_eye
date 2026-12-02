@@ -483,7 +483,7 @@ class HistoryRepository:
     def extract_anchor(msg: Dict[str, Any]) -> Optional[int]:
         seq = (
             msg.get("message_id")
-            if msg.get("_history_backend") == "snowluma"
+            if msg.get("_history_backend") in ("snowluma", "neronet")
             else msg.get("message_seq")
         )
         if seq is None:

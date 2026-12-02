@@ -37,7 +37,7 @@ def methods(path, names):
     return {name: env[name] for name in names}
 
 
-EM = methods(EYE, ['_fetch_page', '_detect_snowluma_backend', '_tail_fill'])
+EM = methods(EYE, ['_fetch_page', '_detect_history_backend', '_detect_snowluma_backend', '_tail_fill'])
 ANCHOR = methods(REPO, ['extract_anchor'])['extract_anchor']
 RM = methods(REPO, ['_init_schema', 'upsert_sync_state', 'get_sync_state',
                     'update_coverage_from_messages', 'rebuild_oldest_seq_from_messages'])
@@ -71,7 +71,8 @@ class FakeBot:
 
 def eye_instance():
     obj = SimpleNamespace(_snowluma_history_cursors={}, _napcat_history_cursors={},
-                          _snowluma_backends=weakref.WeakKeyDictionary(),
+                          _neronet_history_cursors={},
+                          _history_backends=weakref.WeakKeyDictionary(),
                           repo=SimpleNamespace(extract_anchor=ANCHOR))
     for name, func in EM.items():
         setattr(obj, name, MethodType(func, obj))
@@ -113,6 +114,51 @@ class HistoryCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         page = await obj._fetch_page(bot, '123', 999)
         self.assertEqual(bot.history_params(), [dict(group_id=123, message_seq=0, reverseOrder=True)])
         self.assertEqual(ANCHOR(page[0]), 800)
+
+    async def test_eye_neronet_pages_with_message_id_and_explicit_count(self):
+        obj = eye_instance()
+        bot = FakeBot('NeroNet', pages=[
+            [{'message_id': 1290800616, 'time': 100}],
+            [{'message_id': 1290800615, 'time': 90}],
+        ])
+        page = await obj._fetch_page(bot, '123', 0)
+        self.assertEqual(
+            bot.history_params()[0],
+            dict(group_id=123, message_id=0, count=100),
+        )
+        self.assertEqual(ANCHOR(page[0]), 1290800616)
+        await obj._fetch_page(bot, '123', ANCHOR(page[0]))
+        self.assertEqual(
+            bot.history_params()[1],
+            dict(group_id=123, message_id=1290800616, count=100),
+        )
+
+    async def test_eye_neronet_anchor_prefers_message_id_over_message_seq(self):
+        self.assertEqual(
+            ANCHOR({'message_id': 77, 'message_seq': 5, '_history_backend': 'neronet'}),
+            77,
+        )
+
+    async def test_eye_neronet_stale_cursor_restarts_from_latest_page(self):
+        obj = eye_instance()
+        bot = FakeBot('NeroNet', pages=[
+            [{'message_id': 111, 'time': 100}],
+            [],
+            [{'message_id': 222, 'time': 50}],
+        ])
+        await obj._fetch_page(bot, '123', 0)
+        page = await obj._fetch_page(bot, '123', 111)
+        # 旧临时 ID 已失效：第一次带 111 回空，随后清掉游标改从最新页取。
+        self.assertEqual([p['message_id'] for p in bot.history_params()], [0, 111, 0])
+        self.assertEqual(ANCHOR(page[0]), 222)
+        self.assertEqual(obj._neronet_history_cursors[(id(bot), '123')], 222)
+
+    async def test_eye_neronet_does_not_reuse_persisted_napcat_cursor(self):
+        obj = eye_instance()
+        bot = FakeBot('NeroNet', pages=[[{'message_id': 333, 'time': 100}]])
+        page = await obj._fetch_page(bot, '123', 1290800616)
+        self.assertEqual(bot.history_params()[0], dict(group_id=123, message_id=0, count=100))
+        self.assertEqual(ANCHOR(page[0]), 333)
 
     async def test_eye_tail_rebootstrap_can_cross_more_than_three_cached_pages(self):
         obj = eye_instance()

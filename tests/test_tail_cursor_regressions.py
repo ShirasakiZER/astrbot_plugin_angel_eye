@@ -251,3 +251,19 @@ class TailCursorRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(bot.history_calls, history_params(app, '123', [0] * 3))
                 self.assertEqual(service.repo.count_messages('123'), 1)
                 self.assertFalse(service.repo.get_sync_state('123').history_exhausted)
+
+    async def test_head_fill_stops_at_requested_window(self):
+        service = self.new_service('head-window')
+        self.seed(service, '123', 'NapCat', [message(1, 1000)])
+        bot = HistoryBot('NapCat', pages={
+            0: [message(3, 1100), message(2, 1200)],
+            3: [message(5, 800), message(4, 900)],
+            5: [message(6, 600)],
+        })
+
+        result = await asyncio.wait_for(service._head_fill(
+            bot, '123', service.repo.get_sync_state('123'), 950), timeout=2)
+
+        self.assertEqual(result.stop_reason, 'target_reached')
+        self.assertEqual(result.pages_fetched, 2)
+        self.assertEqual(bot.history_calls, history_params('NapCat', '123', [0, 3]))

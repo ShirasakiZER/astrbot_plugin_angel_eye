@@ -72,31 +72,48 @@ class QQChatHistoryService:
         # 仅接受当前协议端回包确认过的游标，不复用 NapCat 持久化序号。
         self._snowluma_history_cursors: Dict[tuple[int, str], int] = {}
         self._napcat_history_cursors: Dict[tuple[int, str], int] = {}
+        # NeroNet 的 get_group_msg_history 只认 message_id，且该 ID 是进程内
+        # 随机生成的临时 ID（重启 / 索引逐出后即失效），游标按连接和群隔离。
+        self._neronet_history_cursors: Dict[tuple[int, str], int] = {}
         # Stable message IDs keep failed resources from monopolizing each query.
         # Retain at most 64 IDs per scope and 128 recently used connection/groups.
         self._forward_index_rotation: Dict[tuple[int, str], List[str]] = {}
         # 协议端类型是连接的属性，一个 bot 只会是其中一种。识别结果留在内存里，
         # 不必每翻一页都去问一次 get_version_info。键用 bot 对象本身，随连接回收，
         # 不会因为 id 复用串到另一条连接上。
-        self._snowluma_backends: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+        self._history_backends: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
-    async def _detect_snowluma_backend(self, bot: "Bot") -> bool:
-        """识别协议端类型，按连接缓存。识别不出时不缓存，下次再问。"""
-        cached = self._snowluma_backends.get(bot)
+    async def _detect_history_backend(self, bot: "Bot") -> str:
+        """识别协议端类型，按连接缓存：snowluma / neronet / napcat / unknown。"""
+        cached = self._history_backends.get(bot)
         if cached is not None:
             return cached
         try:
             version = await bot.api.call_action("get_version_info")
         except Exception:
             # 探测暂时失败：这次判定不了，不写缓存。
-            return False
-        if isinstance(version, dict):
-            version = version.get("data", version)
-            if isinstance(version, dict) and version.get("app_name"):
-                is_snowluma = "snowluma" in str(version["app_name"]).lower()
-                self._snowluma_backends[bot] = is_snowluma
-                return is_snowluma
-        return False
+            return "unknown"
+        if not isinstance(version, dict):
+            return "unknown"
+        version = version.get("data", version)
+        if not isinstance(version, dict) or not version.get("app_name"):
+            return "unknown"
+        app_name = str(version["app_name"]).lower()
+        if "snowluma" in app_name:
+            backend = "snowluma"
+        elif "neronet" in app_name:
+            # NeroNet 只接受 message_id 作为回溯锚点：message_seq、
+            # reverseOrder 都会被静默忽略，回包也不带 message_seq / real_id。
+            backend = "neronet"
+        else:
+            # NapCat / OpenQQ / 其他 OneBot 实现，继续按 message_seq 分页。
+            backend = "napcat"
+        self._history_backends[bot] = backend
+        return backend
+
+    async def _detect_snowluma_backend(self, bot: "Bot") -> bool:
+        """兼容旧调用点：仅判断当前连接是否为 SnowLuma。"""
+        return await self._detect_history_backend(bot) == "snowluma"
 
     async def get_messages(
         self,
@@ -401,11 +418,13 @@ class QQChatHistoryService:
                 covered_to=page_max_time,
             )
 
-            if is_empty_cache and page_min_time <= target_start:
+            if page_min_time <= target_start:
+                # 只回溯到本次查询需要的最早时间点即可：查询窗口外的旧空洞
+                # 留给之后更早的查询去补，避免一次请求从最新一路翻到几个月前。
                 stop_reason = "target_reached"
                 logger.info(
                     "AngelEye[head]: group=%s page=%s cursor=%s page_range=(%s,%s) inserted=%s "
-                    "target_start=%s empty_cache=True decision=stop:target_reached",
+                    "target_start=%s empty_cache=%s decision=stop:target_reached",
                     group_id,
                     pages_fetched,
                     cursor_id,
@@ -413,6 +432,7 @@ class QQChatHistoryService:
                     page_max_time,
                     insert_result.inserted_count,
                     target_start,
+                    is_empty_cache,
                 )
                 break
 
@@ -584,41 +604,76 @@ class QQChatHistoryService:
 
     async def _fetch_page(self, bot: "Bot", group_id: str, cursor_id: int) -> List[Dict]:
         cursor_key = (id(bot), str(group_id))
-        is_snowluma = await self._detect_snowluma_backend(bot)
+        backend = await self._detect_history_backend(bot)
 
         payload = {
             "group_id": int(group_id),
         }
-        if is_snowluma:
+        if backend == "snowluma":
             # 存量 oldest_seq 可能属于 NapCat，必须从最新页重新取得 SnowLuma 锚点。
             known_cursor = self._snowluma_history_cursors.get(cursor_key)
             payload.update(
                 message_id=int(cursor_id) if cursor_id == known_cursor else 0,
                 reverse_order=True,
             )
+            self._napcat_history_cursors.pop(cursor_key, None)
+            self._neronet_history_cursors.pop(cursor_key, None)
+        elif backend == "neronet":
+            # NeroNet 的 message_id 是进程内临时 ID：只在当前连接确认过时复用，
+            # 否则从最新页重新取锚点。它只认 message_id，不认 message_seq /
+            # reverseOrder，也必须显式传 count（默认只有 20 条）。
+            known_cursor = self._neronet_history_cursors.get(cursor_key)
+            payload.update(
+                message_id=int(cursor_id) if cursor_id == known_cursor else 0,
+                count=100,
+            )
+            self._snowluma_history_cursors.pop(cursor_key, None)
+            self._napcat_history_cursors.pop(cursor_key, None)
         else:
             self._snowluma_history_cursors.pop(cursor_key, None)
+            self._neronet_history_cursors.pop(cursor_key, None)
             known_cursor = self._napcat_history_cursors.get(cursor_key)
             payload.update(message_seq=int(cursor_id) if cursor_id == known_cursor else 0,
                            reverseOrder=True)
+
         result = await bot.api.call_action("get_group_msg_history", **payload)
         if not result or "messages" not in result:
             raise ValueError(f"API返回无效结果: {result}")
         messages = result.get("messages", [])
         if not isinstance(messages, list):
             raise ValueError(f"API返回 messages 非列表: {type(messages)}")
-        if not is_snowluma and messages:
+
+        if backend == "neronet" and not messages and cursor_id != 0:
+            # 游标对应的临时 ID 已失效（NeroNet 重启、索引逐出）：回包就是这个
+            # 连接上的空页，不代表历史到底。清掉旧游标，从最新页重新取锚点，
+            # 让分页继续而不是在第一页断掉。
+            self._neronet_history_cursors.pop(cursor_key, None)
+            payload["message_id"] = 0
+            result = await bot.api.call_action("get_group_msg_history", **payload)
+            if not result or "messages" not in result:
+                raise ValueError(f"API返回无效结果: {result}")
+            messages = result.get("messages", [])
+            if not isinstance(messages, list):
+                raise ValueError(f"API返回 messages 非列表: {type(messages)}")
+
+        if backend == "neronet":
+            if messages:
+                messages = [dict(message, _history_backend="neronet") for message in messages]
+                next_cursor = self.repo.extract_anchor(messages[0])
+                if next_cursor is None:
+                    raise ValueError("NeroNet 历史回包缺少有效 message_id 游标")
+                self._neronet_history_cursors[cursor_key] = next_cursor
+        elif backend == "snowluma":
+            if messages:
+                messages = [dict(message, _history_backend="snowluma") for message in messages]
+                next_cursor = self.repo.extract_anchor(messages[0])
+                if next_cursor is None:
+                    raise ValueError("SnowLuma 历史回包缺少有效 message_id 游标")
+                self._snowluma_history_cursors[cursor_key] = next_cursor
+        elif messages:
             next_cursor = self.repo.extract_anchor(messages[0])
             if next_cursor is not None:
                 self._napcat_history_cursors[cursor_key] = next_cursor
-        if is_snowluma:
-            self._napcat_history_cursors.pop(cursor_key, None)
-        if is_snowluma and messages:
-            messages = [dict(message, _history_backend="snowluma") for message in messages]
-            next_cursor = self.repo.extract_anchor(messages[0])
-            if next_cursor is None:
-                raise ValueError("SnowLuma 历史回包缺少有效 message_id 游标")
-            self._snowluma_history_cursors[cursor_key] = next_cursor
         return messages
 
     def _determine_coverage_status(self, query_start: int, query_end: int, state: SyncState) -> str:
