@@ -38,26 +38,5 @@ jobs:
             exit 1
           fi
 
-      - name: Update feature branches from master
-        run: |
-          set -euo pipefail
-          for branch in fix/neronet-history; do
-            if git ls-remote --exit-code --heads origin "refs/heads/${branch}" >/dev/null 2>&1; then
-              git checkout -B "${branch}" "origin/${branch}"
-              if ! git merge --no-edit master; then
-                echo "::error::master 合入 ${branch} 冲突，需要手动解决"
-                git merge --abort || true
-                exit 1
-              fi
-            else
-              echo "跳过不存在的分支：${branch}"
-            fi
-          done
-
       - name: Push
-        run: |
-          set -euo pipefail
-          git push origin master
-          if git ls-remote --exit-code --heads origin refs/heads/fix/neronet-history >/dev/null 2>&1; then
-            git push origin fix/neronet-history
-          fi
+        run: git push origin master
