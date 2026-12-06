@@ -1,0 +1,89 @@
+name: upstream-notify
+
+# 上游有新提交、且尚未合入本 fork 时，通过 Server酱 推送到微信。
+# 需要仓库 Secret：SERVERCHAN_SENDKEY（Server酱 Turbo 的 SendKey）。
+# 去噪：把「已通知过的上游 SHA」记在状态分支 upstream-notify-state 上，
+# 同一批上游提交只推送一次，不会每 30 分钟刷屏。
+on:
+  schedule:
+    - cron: "*/30 * * * *" # 每 30 分钟检查一次上游
+  workflow_dispatch:
+
+permissions:
+  contents: write # 仅用于写状态分支 upstream-notify-state
+
+concurrency:
+  group: upstream-notify
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: kawayiYokami/astrbot_plugin_angel_eye
+  UPSTREAM_BRANCH: master
+  FORK_BRANCH: master
+  PLUGIN_NAME: 天使之眼
+
+jobs:
+  check:
+    name: Check upstream and notify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FORK_BRANCH }}
+          fetch-depth: 0
+
+      - name: Fetch upstream and read notify state
+        id: state
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null || true
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+          last=""
+          if git fetch --no-tags --depth=1 origin upstream-notify-state 2>/dev/null; then
+            last="$(git show FETCH_HEAD:.upstream-sha 2>/dev/null || true)"
+          fi
+          upstream="$(git rev-parse "upstream/${UPSTREAM_BRANCH}")"
+          behind="$(git rev-list --count "HEAD..upstream/${UPSTREAM_BRANCH}")"
+          echo "last=${last}" >> "$GITHUB_OUTPUT"
+          echo "upstream=${upstream}" >> "$GITHUB_OUTPUT"
+          echo "behind=${behind}" >> "$GITHUB_OUTPUT"
+
+      - name: Notify via Server酱
+        id: notify
+        if: steps.state.outputs.behind != '0' && steps.state.outputs.upstream != steps.state.outputs.last
+        env:
+          SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+          BEHIND: ${{ steps.state.outputs.behind }}
+          UPSTREAM_SHA: ${{ steps.state.outputs.upstream }}
+          UPSTREAM_OWNER: ${{ env.UPSTREAM_REPO }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$SENDKEY" ]; then
+            echo "::warning::未配置 SERVERCHAN_SENDKEY，跳过推送（状态不写入，配置后会补发）"
+            exit 0
+          fi
+          latest="$(git log -1 --pretty='%h %s' "upstream/${UPSTREAM_BRANCH}")"
+          title="[${PLUGIN_NAME}] 上游有 ${BEHIND} 个新提交"
+          desp="仓库：${UPSTREAM_REPO}（${UPSTREAM_BRANCH}）
+          新增：${BEHIND} 个提交，尚未合入 fork
+          最新：${latest}
+          对比：https://github.com/${GITHUB_REPOSITORY}/compare/${FORK_BRANCH}...${UPSTREAM_OWNER%%/*}:${UPSTREAM_BRANCH}
+          同步：每天 03:00 自动合并（sync-upstream），冲突会单独告警"
+          curl -fsS --retry 3 "https://sctapi.ftqq.com/${SENDKEY}.send" \
+            --data-urlencode "title=${title}" \
+            --data-urlencode "desp=${desp}" > /dev/null
+          echo "已推送 Server酱 通知"
+
+          # 记录本次已通知的上游 SHA，避免同一批提交重复推送
+          tmp="$(mktemp -d)"
+          cd "$tmp"
+          git init -q
+          git config user.name "upstream-notify"
+          git config user.email "upstream-notify@users.noreply.github.com"
+          printf '%s\n' "${UPSTREAM_SHA}" > .upstream-sha
+          git add .upstream-sha
+          git commit -qm "chore: 记录已通知的上游 SHA ${UPSTREAM_SHA:0:7}"
+          git push -q --force \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            HEAD:upstream-notify-state
+          echo "已更新通知状态分支"

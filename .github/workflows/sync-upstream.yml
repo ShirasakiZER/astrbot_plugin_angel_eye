@@ -40,3 +40,17 @@ jobs:
 
       - name: Push
         run: git push origin master
+
+      - name: Alert on failure
+        if: failure()
+        env:
+          SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+        run: |
+          if [ -z "$SENDKEY" ]; then
+            echo "::warning::未配置 SERVERCHAN_SENDKEY，跳过推送"
+            exit 0
+          fi
+          # 合并冲突或推送失败时告警，避免 fork 长期停在旧版本而无人察觉
+          curl -fsS --retry 3 "https://sctapi.ftqq.com/${SENDKEY}.send" \
+            --data-urlencode "title=[天使之眼] 上游同步失败，需要手动处理" \
+            --data-urlencode "desp=上游合并冲突或推送失败，请查看：https://github.com/${GITHUB_REPOSITORY}/actions/workflows/sync-upstream.yml" > /dev/null
