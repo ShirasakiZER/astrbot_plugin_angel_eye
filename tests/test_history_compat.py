@@ -129,6 +129,7 @@ class HistoryCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             state.covered_from = min(state.covered_from, params.get('covered_from', state.covered_from))
         obj.repo = SimpleNamespace(extract_anchor=ANCHOR, upsert_sync_state=update,
                                   get_sync_state=lambda group: state,
+                                  oldest_message_backend=lambda group: None,
                                   insert_messages=lambda group, page: SimpleNamespace(
                                       inserted_count=0, page_oldest_anchor=ANCHOR(page[0])))
         result = await obj._tail_fill(bot, '123', 60, state)
@@ -164,6 +165,7 @@ class HistoryCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         obj._get_page_time_range = lambda page: (page[0]['time'], page[-1]['time'])
         obj.repo = SimpleNamespace(extract_anchor=ANCHOR, upsert_sync_state=lambda **params: None,
                                   get_sync_state=lambda group: state,
+                                  oldest_message_backend=lambda group: None,
                                   insert_messages=lambda group, page: SimpleNamespace(
                                       inserted_count=0, page_oldest_anchor=ANCHOR(page[0])))
         result = await asyncio.wait_for(obj._tail_fill(bot, '123', 60, state), 1)
