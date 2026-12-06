@@ -1,3 +1,10 @@
+> [!IMPORTANT]
+> **本仓库是 fork，不是上游官方版本。** 上游仓库：[kawayiYokami/astrbot_plugin_angel_eye](https://github.com/kawayiYokami/astrbot_plugin_angel_eye)
+>
+> 本仓库在上游基础上包含本地修改（NeroNet 历史消息游标适配、上游更新微信通知工作流等），并通过 `sync-upstream` 工作流每天自动合并上游；合并冲突时以本仓库当前代码为准。
+>
+> 代码与素材仍遵循上游 `LICENSE` 中的许可（AGPL-3.0），`LICENSE` 与版权声明保持不变。与本地修改相关的问题请提到本仓库 Issues；上游通用问题请提到上游仓库。
+
 # AstrBot Plugin - AngelEye Tool
 
 一个为 AstrBot 设计的函数工具插件，允许大语言模型（LLM）直接查询当前群聊的聊天记录。
