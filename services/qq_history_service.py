@@ -508,6 +508,12 @@ class QQChatHistoryService:
         if cursor_id is None:
             return SyncResult(direction="tail", pages_fetched=0, inserted_count=0, stop_reason="no_cursor")
 
+        # 持久化游标只有在它与库里数据属于同一个协议端时才是权威的；
+        # 换协议端后分值空间不同，仍须从最新页重新取得锚点。
+        is_snowluma = await self._detect_snowluma_backend(bot)
+        stored_backend = self.repo.oldest_message_backend(group_id)
+        trust_cursor = stored_backend == ("snowluma" if is_snowluma else "napcat")
+
         pages_fetched = 0
         inserted_count = 0
         consecutive_failures = 0
@@ -517,7 +523,9 @@ class QQChatHistoryService:
 
         while True:
             try:
-                server_messages = await self._fetch_page(bot, group_id, cursor_id)
+                server_messages = await self._fetch_page(
+                    bot, group_id, cursor_id, trust_cursor=trust_cursor,
+                )
                 consecutive_failures = 0
             except Exception as exc:
                 consecutive_failures += 1
@@ -602,7 +610,13 @@ class QQChatHistoryService:
             stop_reason=stop_reason,
         )
 
-    async def _fetch_page(self, bot: "Bot", group_id: str, cursor_id: int) -> List[Dict]:
+    async def _fetch_page(
+        self,
+        bot: "Bot",
+        group_id: str,
+        cursor_id: int,
+        trust_cursor: bool = False,
+    ) -> List[Dict]:
         cursor_key = (id(bot), str(group_id))
         backend = await self._detect_history_backend(bot)
 
@@ -611,31 +625,26 @@ class QQChatHistoryService:
         }
         if backend == "snowluma":
             # 存量 oldest_seq 可能属于 NapCat，必须从最新页重新取得 SnowLuma 锚点。
+            # tail 已确认游标属于当前协议端时才直接复用，避免把起点扔到最新页。
             known_cursor = self._snowluma_history_cursors.get(cursor_key)
-            payload.update(
-                message_id=int(cursor_id) if cursor_id == known_cursor else 0,
-                reverse_order=True,
-            )
+            use_cursor = int(cursor_id) if trust_cursor or cursor_id == known_cursor else 0
+            payload.update(message_id=use_cursor, reverse_order=True)
             self._napcat_history_cursors.pop(cursor_key, None)
             self._neronet_history_cursors.pop(cursor_key, None)
         elif backend == "neronet":
             # NeroNet 的 message_id 是进程内临时 ID：只在当前连接确认过时复用，
             # 否则从最新页重新取锚点。它只认 message_id，不认 message_seq /
             # reverseOrder，也必须显式传 count（默认只有 20 条）。
-            known_cursor = self._neronet_history_cursors.get(cursor_key)
-            payload.update(
-                message_id=int(cursor_id) if cursor_id == known_cursor else 0,
-                count=100,
-            )
+            use_cursor = int(cursor_id) if trust_cursor or cursor_id == known_cursor else 0
+            payload.update(message_id=use_cursor, count=100)
             self._snowluma_history_cursors.pop(cursor_key, None)
             self._napcat_history_cursors.pop(cursor_key, None)
         else:
             self._snowluma_history_cursors.pop(cursor_key, None)
             self._neronet_history_cursors.pop(cursor_key, None)
             known_cursor = self._napcat_history_cursors.get(cursor_key)
-            payload.update(message_seq=int(cursor_id) if cursor_id == known_cursor else 0,
-                           reverseOrder=True)
-
+            use_cursor = int(cursor_id) if trust_cursor or cursor_id == known_cursor else 0
+            payload.update(message_seq=use_cursor, reverseOrder=True)
         result = await bot.api.call_action("get_group_msg_history", **payload)
         if not result or "messages" not in result:
             raise ValueError(f"API返回无效结果: {result}")

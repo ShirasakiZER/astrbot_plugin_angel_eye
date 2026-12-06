@@ -203,17 +203,22 @@ class HistoryRepository:
 
         if min_time is not None or max_time is not None:
             state = self.get_sync_state(group_id)
-            cursor_time = self._conn.execute(
-                "SELECT MIN(time) AS time FROM messages "
-                "WHERE group_id = ? AND message_seq = ?",
-                (group_id, state.oldest_seq),
-            ).fetchone()["time"]
+            cursor_time = None
+            if state.oldest_seq is not None:
+                cursor_time = self._conn.execute(
+                    "SELECT MIN(time) AS time FROM messages "
+                    "WHERE group_id = ? AND message_seq = ?",
+                    (group_id, state.oldest_seq),
+                ).fetchone()["time"]
             self.upsert_sync_state(
                 group_id=group_id,
                 # Keep a confirmed page boundary when older pages share a second.
+                # A missing cursor row means the confirmed page was not persisted
+                # (inserted=0); that progress lives in sync_state and must survive.
                 oldest_seq=(
                     self.rebuild_oldest_seq_from_messages(group_id)
-                    if state.oldest_seq is None or cursor_time != min_time
+                    if state.oldest_seq is None
+                    or (cursor_time is not None and cursor_time != min_time)
                     else None
                 ),
                 covered_from=min_time,
@@ -465,6 +470,27 @@ class HistoryRepository:
             return int(fallback_id)
         except (TypeError, ValueError):
             return None
+
+    def oldest_message_backend(self, group_id: str) -> Optional[str]:
+        """Return the protocol backend that produced the oldest stored message.
+
+        SnowLuma rows carry a `_history_backend` marker in raw_json; NapCat rows
+        do not. Missing or unreadable rows return None so callers stay uncommitted.
+        """
+        row = self._conn.execute(
+            "SELECT raw_json FROM messages WHERE group_id = ? "
+            "ORDER BY time ASC, id ASC LIMIT 1",
+            (group_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row["raw_json"])
+        except (TypeError, ValueError):
+            return None
+        if isinstance(data, dict) and data.get("_history_backend") == "snowluma":
+            return "snowluma"
+        return "napcat"
 
     def count_messages(self, group_id: str) -> int:
         row = self._conn.execute(

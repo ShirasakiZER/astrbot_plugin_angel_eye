@@ -129,7 +129,7 @@ class TailCursorRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(service.repo.count_messages('123'), 5)
                 self.assertFalse(result.history_exhausted)
                 self.assertEqual(bot.history_calls, history_params(
-                    app, '123', [0, 0, *[anchor(app, n) for n in range(1, 5)]]))
+                    app, '123', [0, anchor(app, 4)]))
 
     async def test_first_bootstrap_anchor_may_equal_unconfirmed_persisted_cursor(self):
         for app in ['SnowLuma', 'NapCat']:
@@ -145,7 +145,7 @@ class TailCursorRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.stop_reasons, ['head:empty', 'tail:target_reached'])
                 self.assertEqual(result.covered_from, 40)
                 self.assertEqual(bot.history_calls, history_params(
-                    app, '123', [0, 0, anchor(app, 1)]))
+                    app, '123', [0, anchor(app, 1)]))
 
     async def test_backend_switches_rebuild_both_directions_in_full_queries(self):
         for first_app, second_app in [('SnowLuma', 'NapCat'), ('NapCat', 'SnowLuma')]:
@@ -160,7 +160,7 @@ class TailCursorRegressionTests(unittest.IsolatedAsyncioTestCase):
                     anchor(first_app, 4): [message(5, 40)]})
                 await self.query(service, bot)
                 self.assertEqual(bot.history_calls, history_params(
-                    first_app, '123', [0, 0, *[anchor(first_app, n) for n in range(1, 5)]]))
+                    first_app, '123', [0, anchor(first_app, 4)]))
                 # 换协议端就是换连接。新连接没有游标记录，两个方向都要按自己的
                 # 协议端类型重新建立锚点。
                 switched = HistoryBot(second_app, {
@@ -187,7 +187,8 @@ class TailCursorRegressionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(numbers=numbers):
                 service = self.new_service(f'cycle-{len(numbers)}')
                 self.seed(service, '123', 'SnowLuma', [message(9, 100)])
-                pages = {0: [message(1, 90)]}
+                start = anchor('SnowLuma', 9)
+                pages = {start: [message(1, 90)]}
                 for current, following in zip(numbers, numbers[1:]):
                     pages[-current] = [message(following, 90 - following)]
                 bot = HistoryBot('SnowLuma', pages)
@@ -197,7 +198,7 @@ class TailCursorRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.stop_reason, 'cursor_cycle')
                 self.assertEqual(result.pages_fetched, len(numbers))
                 self.assertEqual(bot.history_calls, history_params(
-                    'SnowLuma', '123', [0, *[-number for number in numbers[:-1]]]))
+                    'SnowLuma', '123', [start, *[-number for number in numbers[:-1]]]))
 
     async def test_empty_and_missing_anchor_responses_are_bounded(self):
         missing = {'time': 90, 'message': []}
@@ -209,13 +210,14 @@ class TailCursorRegressionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(app=app, page=page):
                 service = self.new_service(f'missing-{app}-{attempts}-{pages_fetched}')
                 self.seed(service, '123', app, [message(9, 100)])
-                bot = HistoryBot(app, {0: page})
+                start = anchor(app, 9)
+                bot = HistoryBot(app, {start: page})
 
                 result = await self.tail(service, bot)
 
                 self.assertEqual(result.stop_reason, reason)
                 self.assertEqual(result.pages_fetched, pages_fetched)
-                self.assertEqual(bot.history_calls, history_params(app, '123', [0] * attempts))
+                self.assertEqual(bot.history_calls, history_params(app, '123', [start] * attempts))
                 self.assertFalse(service.repo.get_sync_state('123').history_exhausted)
 
     async def test_transient_failures_do_not_poison_returned_anchors(self):
@@ -223,9 +225,10 @@ class TailCursorRegressionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(app=app):
                 service = self.new_service(f'retry-{app}')
                 self.seed(service, '123', app, [message(9, 100)])
+                start = anchor(app, 9)
                 bot = HistoryBot(app, {}, responses={
-                    0: [RuntimeError('offline failure'), RuntimeError('offline failure'),
-                        [message(1, 90)]],
+                    start: [RuntimeError('offline failure'), RuntimeError('offline failure'),
+                            [message(1, 90)]],
                     anchor(app, 1): [RuntimeError('offline failure'), RuntimeError('offline failure'),
                                      [message(2, 1)]],
                 })
@@ -235,20 +238,21 @@ class TailCursorRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.stop_reason, 'target_reached')
                 self.assertEqual(result.pages_fetched, 2)
                 self.assertEqual(bot.history_calls, history_params(
-                    app, '123', [0, 0, 0, *[anchor(app, 1)] * 3]))
+                    app, '123', [start] * 3 + [anchor(app, 1)] * 3))
 
     async def test_permanent_failure_stops_after_configured_attempts(self):
         for app in ['SnowLuma', 'NapCat']:
             with self.subTest(app=app):
                 service = self.new_service(f'failed-{app}')
                 self.seed(service, '123', app, [message(9, 100)])
-                bot = HistoryBot(app, {}, responses={0: [RuntimeError('offline failure')]})
+                start = anchor(app, 9)
+                bot = HistoryBot(app, {}, responses={start: [RuntimeError('offline failure')]})
 
                 result = await self.tail(service, bot)
 
                 self.assertEqual(result.stop_reason, 'failures')
                 self.assertEqual(result.pages_fetched, 0)
-                self.assertEqual(bot.history_calls, history_params(app, '123', [0] * 3))
+                self.assertEqual(bot.history_calls, history_params(app, '123', [start] * 3))
                 self.assertEqual(service.repo.count_messages('123'), 1)
                 self.assertFalse(service.repo.get_sync_state('123').history_exhausted)
 
@@ -267,3 +271,50 @@ class TailCursorRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.stop_reason, 'target_reached')
         self.assertEqual(result.pages_fetched, 2)
         self.assertEqual(bot.history_calls, history_params('NapCat', '123', [0, 3]))
+    async def test_tail_first_page_uses_persisted_cursor_not_latest(self):
+        for app in ['SnowLuma', 'NapCat']:
+            with self.subTest(app=app):
+                service = self.new_service(f'direction-{app}')
+                self.seed(service, '123', app, [message(1, 100), message(2, 90)])
+                oldest = anchor(app, 2)
+                bot = HistoryBot(app, {oldest: [message(3, 50)]})
+
+                result = await self.tail(service, bot, start=60)
+
+                self.assertEqual(result.stop_reason, 'target_reached')
+                self.assertEqual(bot.history_calls, history_params(app, '123', [oldest]))
+
+    async def test_inserted_zero_page_keeps_confirmed_tail_cursor(self):
+        service = self.new_service('inserted-zero')
+        self.seed(service, '123', 'NapCat', [message(1, 100), message(2, 90)])
+        # The confirmed page advanced the cursor but inserted no rows.
+        service.repo.upsert_sync_state('123', oldest_seq=7777, covered_from=90, covered_to=100)
+
+        state = service.repo.update_coverage_from_messages('123')
+
+        self.assertEqual(state.oldest_seq, 7777)
+        self.assertEqual(state.covered_from, 90)
+
+    async def test_interrupted_zero_progress_tail_resumes_from_saved_cursor(self):
+        service = self.new_service('resume')
+        self.seed(service, '123', 'NapCat', [message(1, 100), message(2, 90)])
+        # Cursor 3 is acknowledged but yields no insertable rows; cursor 4 then fails.
+        skipped = {'message_seq': 3, 'time': 90, 'sender': {'user_id': 1}, 'message': []}
+        first = HistoryBot('NapCat', {2: [skipped]},
+                           responses={3: [RuntimeError('offline failure')]})
+
+        interrupted = await self.tail(service, first, start=50)
+
+        self.assertEqual(interrupted.stop_reason, 'failures')
+        self.assertEqual(interrupted.pages_fetched, 1)
+        self.assertEqual(service.repo.get_sync_state('123').oldest_seq, 3)
+
+        # The next query recomputes coverage from stored rows first.
+        state = service.repo.update_coverage_from_messages('123')
+        self.assertEqual(state.oldest_seq, 3)
+
+        second = HistoryBot('NapCat', {3: [message(4, 40)]})
+        resumed = await self.tail(service, second, start=50)
+
+        self.assertEqual(resumed.stop_reason, 'target_reached')
+        self.assertEqual(second.history_calls, history_params('NapCat', '123', [3]))
